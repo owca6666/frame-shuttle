@@ -4,7 +4,7 @@ Drag files between a Windows PC and a Steam Frame, over your own network. Nothin
 
 ![Frame Shuttle showing the files on a headset](docs/screenshot.png)
 
-> **Early release.** It is tested against a simulated headset, not yet widely on real ones.
+> **Early release.** It has been confirmed working on a real Steam Frame, but not yet on many setups.
 > If something doesn't work, please open an issue with the message you see.
 
 ## Install
