@@ -1,0 +1,26 @@
+# Push a tag such as v0.1.0 to build the program and prepare a draft release.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - name: Check the tag matches the app version
+        run: python -c "import os, frameshuttle as f; assert os.environ['GITHUB_REF_NAME'] == 'v' + f.__version__, f.__version__"
+      - run: python -m pytest -q
+      - run: python tools/build.py
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt --draft --prerelease --title "Frame Shuttle $GITHUB_REF_NAME" --notes-file CHANGELOG.md

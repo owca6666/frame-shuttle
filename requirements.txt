@@ -1,0 +1,11 @@
+bcrypt==5.1.0
+cffi==2.1.1
+cryptography==51.0.1
+ifaddr==0.2.0
+invoke==3.0.3
+paramiko==5.1.0
+pycparser==3.12
+PyNaCl==1.6.2
+PySide6_Essentials==6.12.1
+shiboken6==6.12.1
+zeroconf==0.154.1
