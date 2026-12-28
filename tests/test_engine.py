@@ -98,7 +98,7 @@ def test_conflicts(fake, frame, tmp_path, choice):
     assert (fake.home / "Downloads/a (2).txt").exists() == (choice == "both")
 
 
-def test_cancel_and_lost_connection_leave_no_partial(fake, frame, tmp_path):
+def test_cancel_leaves_no_partial(fake, frame, tmp_path):
     (tmp_path / "big.bin").write_bytes(os.urandom(20_000_000))
     old = fake.home / "Downloads/big.bin"
     old.write_text("keep me")
@@ -108,16 +108,72 @@ def test_cancel_and_lost_connection_leave_no_partial(fake, frame, tmp_path):
         job.run()
     assert old.read_text() == "keep me" and no_parts(fake.root)
 
-    (fake.home / "Videos/v.bin").write_bytes(os.urandom(20_000_000))
-    out = tmp_path / "out"
-    out.mkdir()
-    down = Job(frame, "down", [entry(frame, "/home/steamos/Videos", "v.bin")], out)
-    down.on_progress = lambda d, t, n: fake.drop_connections()
+
+def interrupt(fake, job, at):
+    """Run `job` until the connection dies at `at` bytes; record where progress restarts afterwards."""
+    job.on_progress = lambda d, t, n: d >= at and fake.drop_connections()
     start = time.time()
     with pytest.raises(Exception):
-        down.run()
-    assert time.time() - start < 40
-    assert list(out.iterdir()) == []
+        job.run()
+    assert time.time() - start < 40 and job.lost
+    seen = []
+    job.on_progress = lambda d, t, n: seen.append(d)
+    return seen
+
+
+@pytest.mark.parametrize("direction", ["up", "down"])
+@pytest.mark.parametrize("source_changes", [False, True])
+def test_resume(fake, frame, tmp_path, direction, source_changes):
+    """The connection dies inside the second of three files."""
+    here, there = tmp_path / "pc", fake.home / "Downloads"
+    here.mkdir()
+    src, dst = (here, there) if direction == "up" else (there, here)
+    (src / "set").mkdir()
+    blobs = {n: os.urandom(size) for n, size in (("a", 2_000_000), ("b", 30_000_000), ("c", 1_000_000))}
+    for n, data in blobs.items():
+        (src / "set" / n).write_bytes(data)
+    source = here / "set" if direction == "up" else entry(frame, "/home/steamos/Downloads", "set")
+    job = Job(frame, direction, [source], "/home/steamos/Downloads" if direction == "up" else here)
+    seen = interrupt(fake, job, 17_000_000)
+    assert (dst / "set/a").read_bytes() == blobs["a"] and not (dst / "set/b").exists()
+    if source_changes:
+        blobs["b"] = os.urandom(30_000_000)
+        (src / "set/b").write_bytes(blobs["b"])
+        os.utime(src / "set/b", (1_700_000_000, 1_700_000_000))
+    frame.connect("127.0.0.1", fake.port, USER)
+    job.run()
+    for n, data in blobs.items():
+        assert (dst / "set" / n).read_bytes() == data
+    if source_changes:
+        assert seen[0] < 3_000_000  # began the changed file again
+    else:
+        assert seen[0] > 5_000_000  # carried on part-way
+    assert job.files == 3 and job.done == job.total == 33_000_000 and no_parts(tmp_path)
+
+
+def test_partial_given_up_while_offline_is_cleaned_later(fake, frame, tmp_path):
+    (tmp_path / "big.bin").write_bytes(os.urandom(20_000_000))
+    job = Job(frame, "up", [tmp_path / "big.bin"], "/home/steamos/Downloads")
+    interrupt(fake, job, 5_000_000)
+    assert not no_parts(fake.root)
+    job.abandon()
+    later = Frame(Settings())  # a new run of the app
+    later.connect("127.0.0.1", fake.port, USER)
+    assert no_parts(fake.root) and not Settings().data["leftovers"]
+    later.close()
+
+
+def test_captures(fake, frame):
+    shots = fake.home / ".local/share/Steam/userdata/123/760/remote/440/screenshots"
+    (shots / "thumbnails").mkdir(parents=True)
+    for f in (shots / "1.jpg", shots / "thumbnails/1.jpg", fake.home / "Videos/film.mp4", fake.home / "Documents/x.png"):
+        f.write_bytes(b"x")
+    (fake.home / "Videos/framecorder/clips").mkdir(parents=True)
+    (fake.home / "Videos/framecorder/clips/clip.mp4").write_bytes(b"x")
+    (fake.home / "Videos/SteamFrame").mkdir()
+    (fake.home / "Videos/SteamFrame/rec.mp4").write_bytes(b"x")
+    assert {e.name for e in frame.captures()} == {"1.jpg", "rec.mp4", "clip.mp4"}
+    assert {e.name for e in frame.captures(["/home/steamos/Documents", "/gone"])} == {"1.jpg", "rec.mp4", "clip.mp4", "x.png"}
 
 
 def test_not_enough_space(fake, frame, tmp_path):

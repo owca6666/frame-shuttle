@@ -28,13 +28,27 @@ or the IP address from Steam Settings › Internet. The headset must be awake an
 
 - Drop files or folders on the list to send them. Drop on a folder to send into it.
 - Drag files out to the desktop or any Explorer folder to copy them to the PC.
-- Right-click for rename, delete and hidden files.
+- **Get new screenshots** copies the screenshots and recordings you haven't copied before into
+  `Pictures\Steam Frame` (change it under Options). It looks in Steam's screenshots and the usual capture
+  folders; right-click any other folder to include it. Steam's background recordings must be exported
+  in Steam first.
+- If the headset sleeps or Wi-Fi drops, remembered headsets reconnect by themselves and transfers carry on
+  where they stopped, as long as the app stays open. (Files dragged out to Explorer are copied by Windows,
+  so those start again. **Save to PC** can resume.)
+- **Transfers** shows what's queued. Reorder it, or retry anything that failed.
+- Ctrl+V sends copied files or a copied picture to the open folder. Ctrl+F searches the folder.
+- Right-click a folder to pin it to the sidebar. Right-click files for rename and delete.
+- Options has image previews, hidden files, and **Add to Explorer's “Send to” menu**. With that on, right-click
+  files in Explorer and choose Send to › Steam Frame (on Windows 11, under *Show more options*). They go to
+  the headset's Downloads folder.
 
 Copying an APK or a game over doesn't install it.
 
 ## Privacy and security
 
 - Files go directly between your PC and headset over SFTP (SSH). There is no account, cloud or telemetry.
+- **Tell me about new versions** is off by default. If you turn it on, the app asks GitHub for the latest
+  version number each time it starts. Nothing else contacts the internet.
 - Your password is never saved. "Remember this PC" adds this app's key to `~/.ssh/authorized_keys` on the
   headset (the line ending `frame-shuttle`; delete it to revoke). The private key stays in
   `%APPDATA%\FrameShuttle`.

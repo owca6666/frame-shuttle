@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0
+
+- **Get new screenshots**: one button copies the headset screenshots and recordings you don't have yet.
+- Interrupted transfers reconnect and carry on where they stopped.
+- Image previews, and a search box for the current folder.
+- A transfer list: see what's queued, reorder it, and retry failures.
+- Ctrl+V sends copied files or pictures to the headset.
+- Pin the folders you use most to the sidebar.
+- Optional: send files from Explorer's “Send to” menu, and be told about new versions (both off by default).
+- Opening the app again now brings up the window that's already open.
+
 ## 0.1.1
 
 - New app icon showing a Steam Frame style headset.

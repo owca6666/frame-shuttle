@@ -1,21 +1,25 @@
 """The window: a connect page, and a browser for the headset you drag files in and out of."""
 import datetime
 import posixpath
-import queue
 import socket
+import tempfile
 import threading
+import time
 from pathlib import Path
 
 import paramiko
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QIcon, QKeySequence, QShortcut, QStandardItem, QStandardItemModel
+from PySide6.QtCore import QEventLoop, QObject, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QDesktopServices, QGuiApplication, QIcon, QKeySequence, QPainter, QPixmap, QShortcut, QStandardItem, QStandardItemModel)
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog,
+    QAbstractItemView, QApplication, QCheckBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar,
     QPushButton, QSpinBox, QStackedWidget, QStyle, QTreeView, QVBoxLayout, QWidget)
 
-from . import __version__, dragout
-from .engine import Cancelled, Frame, HostKeyChanged, Job, NeedPassword, Settings, discover, human
+from . import __version__, dragout, extras
+from .engine import Frame, HostKeyChanged, NeedPassword, Seen, Settings, discover, human, windows_name
+from .previews import SIZE, Previews, previewable
+from .transfers import FAILED, Transfers
 
 STYLE = """
 #title { font-size: 24px; font-weight: 600; }
@@ -27,6 +31,9 @@ QLineEdit, QSpinBox { padding: 2px 5px; min-height: 26px; }
 QTreeView, QListWidget { border: 1px solid palette(mid); border-radius: 6px; }
 QTreeView::item { height: 28px; }
 QListWidget::item { height: 32px; padding-left: 6px; }
+#card QListWidget::item { height: 24px; }
+#notice { background: palette(highlight); }
+#notice QLabel { color: palette(highlighted-text); }
 QTreeView[dropping="true"] { border: 2px solid palette(highlight); }
 """
 
@@ -60,6 +67,22 @@ def explain(e):
     if isinstance(e, (EOFError, ConnectionError, paramiko.SSHException)):
         return "The connection to the headset was lost."
     return str(e) or type(e).__name__
+
+
+HINT = "Drop files here to send them to the headset. Drag files out to copy them to this PC."
+
+
+def framed(pixmap, size=SIZE):
+    """Centre a picture on a fixed-size canvas, so names line up whatever the picture's shape."""
+    ratio = 2
+    canvas = QPixmap(size * ratio)
+    canvas.fill(Qt.transparent)
+    fitted = pixmap.scaled(size * ratio, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    painter = QPainter(canvas)
+    painter.drawPixmap((canvas.width() - fitted.width()) // 2, (canvas.height() - fitted.height()) // 2, fitted)
+    painter.end()
+    canvas.setDevicePixelRatio(ratio)
+    return QIcon(canvas)
 
 
 class FileView(QTreeView):
@@ -141,6 +164,7 @@ class ConnectPage(QWidget):
         self.find.clicked.connect(self.search)
         self.message = QLabel(objectName="error", wordWrap=True)
         for field in (self.host, self.user, self.password):
+            field.textEdited.connect(lambda _: window.stop_retrying())
             field.returnPressed.connect(self.submit)
 
         address = QHBoxLayout()
@@ -182,14 +206,16 @@ class ConnectPage(QWidget):
     def submit(self):
         self.attempt(False)
 
-    def attempt(self, trust):
+    def attempt(self, trust, quiet=False):
+        """`quiet` is an automatic reconnect: the message on screen stays unless you're needed."""
         w = self.window_
         host, user = self.host.text().strip(), self.user.text().strip()
         if not host or not user:
             return self.say("Enter the headset's name or IP address, and the username.")
         port, password, remember = self.port.value(), self.password.text(), self.remember.isChecked()
-        self.say("")
-        self.busy(True)
+        if not quiet:
+            self.say("")
+        self.busy(True, "Reconnecting…" if quiet else "Connecting…")
 
         def ok(_):
             self.busy(False)
@@ -199,6 +225,7 @@ class ConnectPage(QWidget):
         def failed(e):
             self.busy(False)
             if isinstance(e, HostKeyChanged):
+                w.stop_retrying()
                 box = QMessageBox(QMessageBox.Warning, "The headset's identity changed",
                                   "This isn't the same identity as last time. That's normal after a factory "
                                   "reset or a different headset. Otherwise, another device may be posing as it.\n\n"
@@ -209,15 +236,18 @@ class ConnectPage(QWidget):
                 if box.clickedButton() is yes:
                     self.attempt(True)
                 return
+            if quiet and not isinstance(e, NeedPassword):
+                return
             self.say(explain(e))
             if isinstance(e, NeedPassword):
+                w.stop_retrying()
                 self.password.setFocus()
 
         w.bridge.run(lambda: w.frame.connect(host, port, user, password, remember, trust), ok, failed)
 
-    def busy(self, on):
+    def busy(self, on, text=""):
         self.button.setDisabled(on)
-        self.button.setText("Connecting…" if on else "Connect")
+        self.button.setText(text if on else "Connect")
 
     def search(self):
         self.find.setDisabled(True)
@@ -251,31 +281,47 @@ class BrowserPage(QWidget):
         self.path = "/"
         self.ticket = 0
         self.show_hidden = False
-        self.jobs, self.job, self.finished = [], None, ""
+        self.entries, self.rows, self.headset = [], {}, ""
+        self.settings = window.settings
         style = self.style()
         self.folder_icon = style.standardIcon(QStyle.SP_DirIcon)
         self.file_icon = style.standardIcon(QStyle.SP_FileIcon)
+        self.big_folder, self.big_file = (framed(i.pixmap(48, 48)) for i in (self.folder_icon, self.file_icon))
 
         self.places = QListWidget()
         self.places.setFixedWidth(190)
         self.places.setIconSize(QSize(18, 18))
         self.places.setAccessibleName("Places")
         self.places.itemClicked.connect(lambda i: self.go(i.data(Qt.UserRole)))
+        self.places.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.places.customContextMenuRequested.connect(self.places_menu)
 
         self.up = QPushButton("Up")
         self.up.clicked.connect(lambda: self.go(posixpath.dirname(self.path)))
         self.address = QLineEdit()
         self.address.setAccessibleName("Folder path")
         self.address.returnPressed.connect(lambda: self.go(self.address.text().strip() or "/"))
-        new = QPushButton("New folder")
-        new.clicked.connect(self.new_folder)
-        send = QPushButton("Send files…")
-        send.clicked.connect(self.pick_files)
-        self.save = QPushButton("Save to PC…")
-        self.save.clicked.connect(self.save_selected)
+        self.search = QLineEdit(placeholderText="Search this folder", clearButtonEnabled=True)
+        self.search.setAccessibleName("Search this folder")
+        self.search.setFixedWidth(190)
+        self.search.textChanged.connect(lambda _: self.fill())
         bar = QHBoxLayout()
-        for w in (self.up, self.address, new, send, self.save):
+        for w in (self.up, self.address, self.search):
             bar.addWidget(w, 1 if w is self.address else 0)
+
+        send = QPushButton("Send files…", clicked=self.pick_files)
+        self.save = QPushButton("Save to PC…", clicked=self.save_selected)
+        self.shots = QPushButton("Get new screenshots", clicked=self.get_captures)
+        self.shots.setToolTip("Copies the screenshots and recordings you haven't copied before")
+        new = QPushButton("New folder", clicked=self.new_folder)
+        self.options = QPushButton("Options")
+        self.options.setMenu(QMenu(self))
+        self.options.menu().aboutToShow.connect(self.fill_options)
+        tools = QHBoxLayout()
+        for w in (send, self.save, self.shots, new):
+            tools.addWidget(w)
+        tools.addStretch(1)
+        tools.addWidget(self.options)
 
         self.model = QStandardItemModel(0, 3)
         self.view = FileView(self.frame)
@@ -285,15 +331,25 @@ class BrowserPage(QWidget):
         self.view.drag_error.connect(lambda m: self.window_.problem("Some files weren't copied", m))
         self.view.customContextMenuRequested.connect(self.menu)
         self.view.selectionModel().selectionChanged.connect(lambda *a: self.save.setEnabled(bool(self.view.selected())))
-        self.hint = QLabel("Drop files here to send them to the headset. Drag files out to copy them to this PC.",
-                           objectName="hint", alignment=Qt.AlignCenter)
+        self.view.verticalScrollBar().valueChanged.connect(lambda _: self.look.start())
+        self.hint = QLabel(HINT, objectName="hint", alignment=Qt.AlignCenter)
+        self.previews = Previews(self.frame, self)
+        self.previews.ready.connect(self.show_preview)
+        self.look = QTimer(self, interval=80, singleShot=True)
+        self.look.timeout.connect(self.ask_previews)
+        self.transfers = Transfers(self.frame, self.bridge, explain)
+        self.transfers.hide()
+        self.transfers.changed.connect(self.show_status)
+        self.transfers.finished.connect(self.transfer_ended)
 
         self.status = QLabel()
         self.progress = QProgressBar(maximum=1000, textVisible=False)
         self.progress.setFixedHeight(8)
         self.cancel = QPushButton("Cancel")
-        self.cancel.clicked.connect(self.stop)
+        self.cancel.clicked.connect(self.transfers.cancel_current)
         self.space = QLabel(objectName="hint")
+        self.list_button = QPushButton("Transfers", checkable=True)
+        self.list_button.toggled.connect(self.transfers.setVisible)
         disconnect = QPushButton("Disconnect")
         disconnect.clicked.connect(self.disconnect_)
         foot = QHBoxLayout()
@@ -301,10 +357,12 @@ class BrowserPage(QWidget):
         foot.addWidget(self.progress, 2)
         foot.addWidget(self.cancel)
         foot.addWidget(self.space)
+        foot.addWidget(self.list_button)
         foot.addWidget(disconnect)
 
         right = QVBoxLayout()
         right.addLayout(bar)
+        right.addLayout(tools)
         right.addWidget(self.view, 1)
         right.addWidget(self.hint)
         middle = QHBoxLayout()
@@ -312,42 +370,61 @@ class BrowserPage(QWidget):
         middle.addLayout(right, 1)
         outer = QVBoxLayout(self)
         outer.addLayout(middle, 1)
+        outer.addWidget(self.transfers)
         outer.addLayout(foot)
 
         for keys, fn in ((QKeySequence.Refresh, self.refresh), (QKeySequence.Delete, self.delete), ("F2", self.rename),
                          ("Backspace", self.up.click), ("Return", lambda: self.open_(self.view.currentIndex()))):
             QShortcut(QKeySequence(keys), self.view, fn, context=Qt.WidgetShortcut)
-        self.idle()
+        for keys, fn in ((QKeySequence.Paste, self.paste), (QKeySequence.Find, self.search.setFocus)):
+            QShortcut(QKeySequence(keys), self, fn, context=Qt.WidgetWithChildrenShortcut)
+        QShortcut(QKeySequence("Esc"), self.search, self.search.clear, context=Qt.WidgetShortcut)
+        self.show_status()
 
     # ---- browsing ----
     def start(self):
-        self.go(self.frame.home)
+        """Called on every connection. After a reconnect, stay where we were."""
+        same = self.headset == self.frame.fingerprint
+        self.headset = self.frame.fingerprint
+        self.go(self.path if same else self.frame.home, fallback=self.frame.home)
+        self.found_places = []
+        self.show_places()
 
         def ok(places):
-            self.places.clear()
-            for label, path in places:
-                item = QListWidgetItem(self.folder_icon, label)
-                item.setData(Qt.UserRole, path)
-                item.setToolTip(path)
-                self.places.addItem(item)
+            self.found_places = places
+            self.show_places()
         self.bridge.run(self.frame.places, ok, self.window_.failed)
+        self.transfers.headset_changed()
+        self.transfers.next()
 
-    def go(self, path):
+    def go(self, path, fallback=None):
         self.ticket += 1
         ticket = self.ticket
 
         def work():
-            return self.frame.listdir(path), self.frame.free_space(path)
+            nonlocal path
+            try:
+                return self.frame.listdir(path), self.frame.free_space(path)
+            except (FileNotFoundError, PermissionError):
+                if not fallback or fallback == path:
+                    raise
+                path = fallback
+                return self.frame.listdir(path), self.frame.free_space(path)
 
         def ok(result):
             if ticket != self.ticket:
                 return  # the user has already moved on
-            entries, free = result
-            self.path = posixpath.normpath(path)
+            self.entries, free = result
+            new = posixpath.normpath(path)
+            if new != self.path:
+                self.path = new
+                self.search.blockSignals(True)  # fill() runs just below
+                self.search.clear()
+                self.search.blockSignals(False)
             self.address.setText(self.path)
             self.up.setEnabled(self.path != "/")
             self.space.setText(f"{human(free)} free" if free is not None else "")
-            self.fill(entries)
+            self.fill()
 
         def failed(e):
             if ticket == self.ticket:
@@ -355,17 +432,54 @@ class BrowserPage(QWidget):
                 self.window_.failed(e)
         self.bridge.run(work, ok, failed)
 
+    # ---- sidebar ----
+    def pins(self):
+        return self.settings.data["pins"].setdefault(self.headset, [])
+
+    def show_places(self):
+        self.places.clear()
+        rows = [(label, path, False) for label, path in self.found_places]
+        rows += [("★ " + (posixpath.basename(path) or "/"), path, True) for path in self.pins()]
+        for label, path, pinned in rows:
+            item = QListWidgetItem(self.folder_icon, label)
+            item.setData(Qt.UserRole, path)
+            item.setData(Qt.UserRole + 1, pinned)
+            item.setToolTip(path)
+            self.places.addItem(item)
+
+    def places_menu(self, pos):
+        item = self.places.itemAt(pos)
+        if item and item.data(Qt.UserRole + 1):
+            menu = QMenu(self)
+            menu.addAction("Unpin", lambda: self.toggle_pin(item.data(Qt.UserRole)))
+            menu.exec(self.places.viewport().mapToGlobal(pos))
+
+    def toggle_pin(self, path):
+        pins = self.pins()
+        pins.remove(path) if path in pins else pins.append(path)
+        self.settings.save()
+        self.show_places()
+
     def refresh(self):
         self.go(self.path)
 
-    def fill(self, entries):
+    def fill(self):
+        wanted = self.search.text().strip().lower()
+        shown = [e for e in self.entries if (self.show_hidden or not e.name.startswith(".")) and wanted in e.name.lower()]
+        pictures = self.settings.data["previews"] and any(previewable(e) for e in shown)
+        self.view.setIconSize(SIZE if pictures else QSize(18, 18))
+        self.view.setStyleSheet("QTreeView::item { height: 68px; }" if pictures else "")
+        folder_icon, file_icon = ((self.big_folder, self.big_file) if pictures
+                                  else (self.folder_icon, self.file_icon))
         self.model.clear()
+        self.rows = {}
         self.model.setHorizontalHeaderLabels(["Name", "Size", "Modified"])
-        for e in entries:
-            if e.name.startswith(".") and not self.show_hidden:
-                continue
-            name = QStandardItem(self.folder_icon if e.is_dir else self.file_icon, e.name)
+        for e in shown:
+            name = QStandardItem(folder_icon if e.is_dir else file_icon, e.name)
             name.setData(e, Qt.UserRole)
+            self.rows[e.path] = name
+            if pictures and (image := self.previews.get(e)):
+                name.setIcon(framed(QPixmap.fromImage(image)))
             size = QStandardItem("" if e.is_dir else human(e.size))
             size.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             when = QStandardItem(datetime.datetime.fromtimestamp(e.mtime).strftime("%d %b %Y  %H:%M"))
@@ -376,6 +490,31 @@ class BrowserPage(QWidget):
         self.view.setColumnWidth(1, 100)
         self.view.setColumnWidth(2, 160)
         self.save.setEnabled(False)
+        self.hint.setText(f"Nothing here matches “{self.search.text().strip()}”." if wanted and not shown else HINT)
+        self.look.start()
+
+    # ---- previews: only for rows on screen ----
+    def ask_previews(self):
+        if not self.settings.data["previews"] or not self.frame.connected:
+            return self.previews.want([])
+        area, wanted = self.view.viewport().rect(), []
+        first = self.view.indexAt(area.topLeft())
+        for row in range(max(first.row(), 0), self.model.rowCount()):
+            if self.view.visualRect(self.model.index(row, 0)).top() > area.bottom():
+                break
+            entry = self.view.entry(self.model.index(row, 0))
+            if previewable(entry):
+                wanted.append(entry)
+        self.previews.want(wanted)
+
+    def show_preview(self, entry, image):
+        item = self.rows.get(entry.path)
+        if item and self.settings.data["previews"] and item.data(Qt.UserRole).mtime == entry.mtime:
+            item.setIcon(framed(QPixmap.fromImage(image)))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.look.start()
 
     def open_(self, index):
         entry = self.view.entry(index)
@@ -391,16 +530,57 @@ class BrowserPage(QWidget):
                 menu.addAction("Rename…", self.rename)
             menu.addAction("Delete…", self.delete)
             menu.addSeparator()
+        folder = chosen[0].path if len(chosen) == 1 and chosen[0].is_dir else None if chosen else self.path
+        if folder:
+            menu.addAction("Unpin from sidebar" if folder in self.pins() else "Pin to sidebar",
+                           lambda: self.toggle_pin(folder))
+            included = menu.addAction("Include in “Get new screenshots”", lambda: self.toggle_captures(folder))
+            included.setCheckable(True)
+            included.setChecked(folder in self.capture_folders())
+            menu.addSeparator()
+        menu.addAction("Paste", self.paste).setEnabled(self.can_paste())
         menu.addAction("New folder…", self.new_folder)
         menu.addAction("Refresh", self.refresh)
-        hidden = menu.addAction("Show hidden files", self.toggle_hidden)
-        hidden.setCheckable(True)
-        hidden.setChecked(self.show_hidden)
         menu.exec(self.view.viewport().mapToGlobal(pos))
+
+    def fill_options(self):
+        menu, data = self.options.menu(), self.settings.data
+        menu.clear()
+
+        def switch(text, on, fn, enabled=True):
+            action = menu.addAction(text, fn)
+            action.setCheckable(True)
+            action.setChecked(on)
+            action.setEnabled(enabled)
+        switch("Show image previews", data["previews"], self.toggle_previews)
+        switch("Show hidden files", self.show_hidden, self.toggle_hidden)
+        menu.addSeparator()
+        menu.addAction("Open screenshots folder on this PC", self.open_captures)
+        menu.addAction("Change screenshots folder…", self.pick_captures)
+        menu.addSeparator()
+        switch("Add to Explorer's “Send to” menu", extras.in_send_to(), self.toggle_send_to,
+               bool(extras.program()))
+        switch("Tell me about new versions (asks GitHub)", data["updates"], self.toggle_updates)
 
     def toggle_hidden(self):
         self.show_hidden = not self.show_hidden
         self.refresh()
+
+    def toggle_previews(self):
+        self.settings.data["previews"] = not self.settings.data["previews"]
+        self.settings.save()
+        self.fill()
+
+    def toggle_updates(self):
+        self.settings.data["updates"] = not self.settings.data["updates"]
+        self.settings.save()
+        self.window_.check_updates()
+
+    def toggle_send_to(self):
+        try:
+            extras.set_send_to(not extras.in_send_to())
+        except OSError as e:
+            self.window_.problem("Send to menu", explain(e))
 
     def _change(self, work):
         self.bridge.run(work, lambda _: self.refresh(), lambda e: (self.refresh(), self.window_.failed(e)))
@@ -439,105 +619,133 @@ class BrowserPage(QWidget):
         if box.clickedButton() is yes:
             self._change(lambda: [self.frame.delete(e) for e in chosen])
 
-    # ---- transfers, one at a time ----
+    # ---- transfers ----
     def pick_files(self):
         if paths := QFileDialog.getOpenFileNames(self, "Send files to the headset")[0]:
             self.upload(paths, None)
 
     def upload(self, paths, folder):
-        self.enqueue("up", paths, folder.path if folder else self.path)
+        if paths:
+            self.transfers.add("up", paths, folder.path if folder else self.path)
 
     def save_selected(self):
         if chosen := self.view.selected():
             if dest := QFileDialog.getExistingDirectory(self, "Save to"):
-                self.enqueue("down", chosen, dest)
+                self.transfers.add("down", chosen, dest)
 
-    def enqueue(self, direction, sources, dest):
-        self.jobs.append(Job(self.frame, direction, sources, dest))
-        self.next()
+    def can_paste(self):
+        mime = QGuiApplication.clipboard().mimeData()
+        return bool(mime) and (any(u.isLocalFile() for u in mime.urls()) or mime.hasImage())
 
-    def next(self):
-        if self.job or not self.jobs:
+    def paste(self):
+        """Send copied files, or a copied picture such as a screenshot, to this folder."""
+        mime = QGuiApplication.clipboard().mimeData()
+        paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()] if mime else []
+        if paths:
+            return self.upload(paths, None)
+        image = QGuiApplication.clipboard().image()
+        if image.isNull():
             return
-        job = self.job = self.jobs.pop(0)
-        job.on_conflict = self.ask_conflict
-        job.current = ""
+        temp = tempfile.mkdtemp(prefix="FrameShuttle-")
+        name = datetime.datetime.now().strftime("Pasted %Y-%m-%d %H.%M.%S.png")
+        if image.save(str(Path(temp, name))):
+            self.transfers.add("up", [str(Path(temp, name))], self.path, temp=temp)
+        else:
+            self.window_.problem("Paste", "That picture couldn't be read from the clipboard.")
 
-        def progress(done, total, name):  # read by the timer, so fast transfers don't flood the UI
-            job.current = name
-        job.on_progress = progress
-        self.timer = QTimer(self, interval=100)
-        self.timer.timeout.connect(self.tick)
-        self.timer.start()
+    def show_status(self):
+        transfers = self.transfers
+        job, waiting = transfers.job, len(transfers.unfinished()) - bool(transfers.job)
         for w in (self.progress, self.cancel):
-            w.show()
-        self.tick()
-
-        def end(message, error=None):
-            self.timer.stop()
-            self.job = None
-            self.finished = message
-            self.idle()
-            if job.direction == "up" and self.frame.connected:
-                self.refresh()
-            if error:
-                self.jobs.clear()
-                self.window_.failed(error)
-            self.next()
-
-        def ok(_):
-            count = "1 file" if job.files == 1 else f"{job.files} files"
-            end(f"Sent {count} to the headset" if job.direction == "up" else f"Saved {count} to this PC")
-
-        def failed(e):
-            if isinstance(e, Cancelled):
-                end("Cancelled")
-            else:
-                end("Transfer stopped", e)
-        self.bridge.run(job.run, ok, failed)
-
-    def tick(self):
-        job = self.job
+            w.setVisible(bool(job))
+        self.list_button.setText(f"Transfers ({len(transfers.jobs)})" if transfers.jobs else "Transfers")
+        self.shots.setEnabled(not any(j.kind == "captures" for j in transfers.unfinished()))
+        metrics = self.status.fontMetrics()
         if not job:
+            self.status.setText(metrics.elidedText(transfers.message, Qt.ElideRight, 420))
+            self.status.setToolTip(transfers.message)
             return
         verb = "Sending" if job.direction == "up" else "Saving"
-        waiting = f"  (+{len(self.jobs)} waiting)" if self.jobs else ""
-        name = self.status.fontMetrics().elidedText(job.current, Qt.ElideMiddle, 200)
-        self.status.setText(f"{verb} {name}  {human(job.done)} of {human(job.total)}{waiting}"
-                            if job.total else f"Preparing…{waiting}")
+        more = f"  (+{waiting} waiting)" if waiting else ""
+        name = metrics.elidedText(job.current, Qt.ElideMiddle, 200)
+        self.status.setText(f"{verb} {name}  {human(job.done)} of {human(job.total)}{more}"
+                            if job.total else f"Preparing…{more}")
         self.progress.setValue(int(1000 * job.done / job.total) if job.total else 0)
 
-    def idle(self):
-        self.progress.hide()
-        self.cancel.hide()
-        self.status.setText(self.finished)
+    def transfer_ended(self, job):
+        if job.direction == "up" and self.frame.connected:
+            self.refresh()
+        if job.state == FAILED:
+            self.list_button.setChecked(True)
+        self.window_.check()
 
-    def stop(self):
-        self.jobs.clear()
-        if self.job:
-            self.job.cancel.set()
+    # ---- screenshots ----
+    def capture_folders(self):
+        return self.settings.data["capture_folders"].setdefault(self.headset, [])
 
-    def ask_conflict(self, names):
-        """Called on a worker thread; waits for the answer from the UI thread."""
-        answer = queue.Queue()
+    def toggle_captures(self, folder):
+        folders = self.capture_folders()
+        folders.remove(folder) if folder in folders else folders.append(folder)
+        self.settings.save()
 
-        def ask():
-            what = f"“{names[0]}” already exists" if len(names) == 1 else f"{len(names)} items already exist"
-            box = QMessageBox(QMessageBox.Question, "Already there",
-                              f"{what} in that folder. Folders that already exist are merged.", parent=self)
-            replace = box.addButton("Replace", QMessageBox.DestructiveRole)
-            both = box.addButton("Keep both", QMessageBox.AcceptRole)
-            box.addButton(QMessageBox.Cancel)
-            box.setDefaultButton(both)
-            box.exec()
-            answer.put({replace: "replace", both: "both"}.get(box.clickedButton(), "cancel"))
-        self.bridge.call.emit(ask)
-        return answer.get()
+    def captures_dir(self):
+        pictures = QStandardPaths.writableLocation(QStandardPaths.PicturesLocation)
+        return Path(self.settings.data["captures_dir"] or Path(pictures, "Steam Frame"))
+
+    def pick_captures(self):
+        if folder := QFileDialog.getExistingDirectory(self, "Save screenshots to", str(self.captures_dir())):
+            self.settings.data["captures_dir"] = folder
+            self.settings.save()
+
+    def open_captures(self):
+        try:
+            self.captures_dir().mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return self.window_.problem("Screenshots folder", str(e))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.captures_dir())))
+
+    def get_captures(self):
+        dest, seen, extra = self.captures_dir(), Seen(self.headset), list(self.capture_folders())
+        self.shots.setEnabled(False)
+        self.say("Looking for new screenshots…")
+
+        def work():
+            dest.mkdir(parents=True, exist_ok=True)
+            here = {p.name.lower(): p.stat().st_size for p in dest.iterdir() if p.is_file()}
+            new = []
+            for e in self.frame.captures(extra):
+                if seen.key(e) in seen.keys:
+                    continue
+                if here.get(windows_name(e.name).lower()) == e.size:
+                    seen.add(e)  # copied some other way
+                else:
+                    new.append(e)
+            seen.save()
+            return sorted(new, key=lambda e: e.mtime)
+
+        def copied(entry):
+            seen.add(entry)
+            seen.save()
+
+        def ok(new):
+            self.say("" if new else "No new screenshots or recordings")
+            if new:
+                count = "1 new screenshot" if len(new) == 1 else f"{len(new)} new screenshots"
+                self.transfers.add("down", new, str(dest), label=count, on_conflict=lambda names: "both",
+                                   on_file=copied, kind="captures")
+
+        def failed(e):
+            self.say("")
+            self.window_.failed(e)
+        self.bridge.run(work, ok, failed)
+
+    def say(self, text):
+        self.transfers.message = text
+        self.show_status()
 
     def disconnect_(self):
         if self.window_.may_stop():
-            self.stop()
-            self.frame.close()
+            self.window_.shut()
             self.window_.show_connect("")
 
 
@@ -555,28 +763,101 @@ class Window(QMainWindow):
         self.stack = QStackedWidget()
         self.stack.addWidget(self.connect_page)
         self.stack.addWidget(self.browser)
-        self.setCentralWidget(self.stack)
+        self.notice = QFrame(objectName="notice")
+        self.notice_text = QLabel()
+        later = QPushButton("Not now", clicked=self.notice.hide)
+        get = QPushButton("Open download page", clicked=lambda: QDesktopServices.openUrl(QUrl(extras.RELEASES)))
+        row = QHBoxLayout(self.notice)
+        row.addWidget(self.notice_text, 1)
+        row.addWidget(get)
+        row.addWidget(later)
+        self.notice.hide()
+        middle = QWidget()
+        box = QVBoxLayout(middle)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.addWidget(self.notice)
+        box.addWidget(self.stack, 1)
+        self.setCentralWidget(middle)
+        self.pending = []  # files sent from Explorer before we were connected
+        self.retrying = False
+        again = QTimer(self, interval=5000)
+        again.timeout.connect(self.retry)
+        again.start()
+        try:
+            extras.repair_send_to()
+        except OSError:
+            pass
+        self.check_updates()
         watch = QTimer(self, interval=2000)
         watch.timeout.connect(self.check)
         watch.start()
-        d = self.settings.data
-        if f"{d['user']}@{d['host']}:{d['port']}" in d["keyed"]:
+        if self.remembered():
             self.connect_page.submit()
 
+    def remembered(self):
+        d = self.settings.data
+        return f"{d['user']}@{d['host']}:{d['port']}" in d["keyed"]
+
     def show_browser(self):
-        self.browser.finished = ""
-        self.browser.idle()
+        self.retrying = False
+        self.browser.say("")
         self.stack.setCurrentWidget(self.browser)
         self.browser.start()
+        self.send_pending()
 
     def show_connect(self, message):
         self.stack.setCurrentWidget(self.connect_page)
         self.connect_page.say(message)
 
     def check(self):
-        if self.stack.currentWidget() is self.browser and not self.frame.connected:
-            self.browser.stop()
-            self.show_connect("The headset disconnected. It may have gone to sleep. Wake it up, then connect again.")
+        if self.stack.currentWidget() is not self.browser or self.frame.connected:
+            return
+        text = "The headset disconnected. It may have gone to sleep. "
+        self.retrying = self.remembered()
+        text += ("Wake it up and Frame Shuttle will reconnect by itself." if self.retrying
+                 else "Wake it up, then connect again.")
+        if self.browser.transfers.unfinished():
+            text += " Your transfers will carry on where they stopped."
+        self.show_connect(text)
+
+    def retry(self):
+        if self.retrying and self.stack.currentWidget() is self.connect_page and self.connect_page.button.isEnabled():
+            self.connect_page.attempt(False, quiet=True)
+
+    def stop_retrying(self):
+        self.retrying = False
+
+    # ---- files from Explorer's "Send to" ----
+    def receive(self, paths):
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.pending += paths
+        self.send_pending()
+
+    def send_pending(self):
+        if not self.pending:
+            return
+        if self.stack.currentWidget() is not self.browser or not self.frame.connected:
+            count = "1 item" if len(self.pending) == 1 else f"{len(self.pending)} items"
+            return self.connect_page.say(f"{count} will be sent to the headset once it's connected.")
+        paths, self.pending = self.pending, []
+
+        def failed(e):
+            self.pending = paths + self.pending
+            self.failed(e)
+        self.bridge.run(self.frame.inbox, lambda folder: self.browser.transfers.add("up", paths, folder), failed)
+
+    def check_updates(self):
+        if not self.settings.data["updates"]:
+            return self.notice.hide()
+
+        def ok(version):
+            if version and self.settings.data["updates"]:
+                self.notice_text.setText(f"Frame Shuttle {version} is available.")
+                self.notice.show()
+        self.bridge.run(extras.newer_version, ok, lambda e: None)
 
     def failed(self, e):
         if self.stack.currentWidget() is self.browser and self.frame.connected:
@@ -588,14 +869,26 @@ class Window(QMainWindow):
         QMessageBox.warning(self, title, text)
 
     def may_stop(self):
-        if not self.browser.job and not dragout._alive:
+        if not self.browser.transfers.unfinished() and not dragout._alive:
             return True
         return QMessageBox.question(self, "Files are still copying", "Stop copying?") == QMessageBox.Yes
 
+    def shut(self):
+        """Stop transfers, giving the current one a moment to clean up, then disconnect."""
+        self.retrying = False
+        transfers = self.browser.transfers
+        transfers.stop()
+        for _ in range(2):  # closing the connection frees a transfer that is stuck on a dead link
+            end = time.monotonic() + 3
+            while transfers.job and time.monotonic() < end:
+                QApplication.processEvents(QEventLoop.ExcludeUserInputEvents, 50)
+                time.sleep(0.01)
+            self.frame.close()
+
     def closeEvent(self, e):
         if self.may_stop():
-            self.browser.stop()
-            self.frame.close()
+            self.shut()
+            self.browser.transfers.tidy_all()
             e.accept()
         else:
             e.ignore()
